@@ -9,6 +9,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <ctime>
 #include <sstream>
@@ -91,8 +92,11 @@ int ConfigureHwParams(snd_pcm_t* pcm, const PcmConfig& config, bool strict, PcmC
     // granted can fail to be a multiple of it and make hw_params() fail.
     if (config.buffer_frames > 0 &&
         snd_pcm_hw_params_get_period_size(params.get(), &period, nullptr) == 0 && period > 0) {
+        // Round up so the ring buffer is never smaller than the requested size
+        // (e.g. 2048 frames on q6asm's 480-frame period step rounds up to 2400
+        // instead of down to 1920 < 2 bursts).
         unsigned int periods =
-                static_cast<unsigned int>((config.buffer_frames + period / 2) / period);
+                static_cast<unsigned int>((config.buffer_frames + period - 1) / period);
         if (periods < 2) periods = 2;
         err = snd_pcm_hw_params_set_periods_near(pcm, params.get(), &periods, nullptr);
         if (err < 0) {
@@ -132,10 +136,17 @@ int ConfigureSwParams(snd_pcm_t* pcm, snd_pcm_stream_t stream, const PcmConfig& 
         LOG(WARNING) << __func__ << ": snd_pcm_sw_params_current: " << ErrorString(err);
         return err;
     }
-    // Playback starts once a full period is queued, capture starts on the
-    // first read (start threshold of 1 frame).
+    // Playback starts once at least two bursts / buffer-minus-one-period are
+    // queued so AudioFlinger's post-xrun write throttle cannot drain a single
+    // burst dry into an underrun loop; capture starts on the first read.
+    const snd_pcm_uframes_t playback_start =
+            effective.buffer_frames > effective.period_frames
+                    ? std::min(effective.buffer_frames,
+                               std::max(effective.period_frames * 2,
+                                        effective.buffer_frames - effective.period_frames))
+                    : effective.period_frames;
     const snd_pcm_uframes_t start_threshold =
-            stream == SND_PCM_STREAM_PLAYBACK ? effective.period_frames : 1;
+            stream == SND_PCM_STREAM_PLAYBACK ? playback_start : 1;
     snd_pcm_sw_params_set_start_threshold(pcm, params.get(), start_threshold);
     snd_pcm_sw_params_set_avail_min(pcm, params.get(), effective.period_frames);
     // The stop threshold is left at its default (the buffer size), so an
@@ -391,6 +402,10 @@ int Pcm::Drop() {
 }
 
 int Pcm::Drain() {
+    if (State() == SND_PCM_STATE_PREPARED) {
+        // Play out any short transfer that did not reach start_threshold yet.
+        snd_pcm_start(handle_.get());
+    }
     const int err = snd_pcm_drain(handle_.get());
     if (err < 0 && err != -EBADFD) {
         LOG(WARNING) << name_ << ": snd_pcm_drain: " << ErrorString(err);
