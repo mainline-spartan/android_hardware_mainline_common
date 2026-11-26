@@ -203,17 +203,17 @@ alsa::PcmConfig StreamMainline::MakePcmConfig() const {
     config.channels = channel_count_;
     config.rate = static_cast<unsigned int>(getContext().getSampleRate());
     if (is_fast_) {
-        // One period per burst: once two bursts are queued, a blocking write
-        // of the next one returns after one period, which is the cycle the
-        // FastMixer expects (it counts a cycle longer than 1.75 periods as an
-        // underrun and sleeps after one shorter than half a period).
+        // One period per burst with at least four periods of ring headroom so
+        // DSP front-ends (such as Qualcomm q6asm, whose internal pipeline
+        // absorbs ~30 ms on startup) cannot drain a 2-period ring dry before
+        // FastMixer wakes from its initial burst.
         config.period_frames = std::max<snd_pcm_uframes_t>(buffer_size_frames_, 64);
+        config.buffer_frames = config.period_frames * 4;
     } else {
-        // Wake up twice per framework burst.
+        // Wake up twice per framework burst and keep two bursts (4 periods) of headroom.
         config.period_frames = std::max<snd_pcm_uframes_t>(buffer_size_frames_ / 2, 64);
+        config.buffer_frames = buffer_size_frames_ * 2;
     }
-    // Keep two bursts of headroom.
-    config.buffer_frames = buffer_size_frames_ * 2;
     return config;
 }
 
