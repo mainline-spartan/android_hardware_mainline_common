@@ -85,6 +85,8 @@ struct Nl80211HalState {
 
     wifi_event_handler event_handler{};
     bool has_event_handler = false;
+    wifi_radio_mode_change_handler radio_mode_handler{};
+    bool has_radio_mode_handler = false;
 
     bool init();
     void teardown();
@@ -336,6 +338,15 @@ bool Nl80211HalState::refreshIfacesLocked() {
     }
 
     iface_handle_ptrs.clear();
+    for (auto it = ifaces_by_name.begin(); it != ifaces_by_name.end();) {
+        bool present = std::any_of(dctx.found.begin(), dctx.found.end(),
+                                   [&](const auto& p) { return p.first == it->first; });
+        if (!present) {
+            it = ifaces_by_name.erase(it);
+        } else {
+            ++it;
+        }
+    }
     for (const auto& [name, idx] : dctx.found) {
         auto it = ifaces_by_name.find(name);
         if (it == ifaces_by_name.end()) {
@@ -425,8 +436,53 @@ bool Nl80211HalState::queryWiphyChannelsLocked(std::vector<ChannelInfo>* out_cha
 
 bool Nl80211HalState::createVirtualIfaceLocked(const char* ifname, enum nl80211_iftype iftype) {
     if (!ifname || ifname[0] == '\0') return false;
-    if (if_nametoindex(ifname) != 0) {
-        LOG(INFO) << "Virtual interface " << ifname << " already exists";
+    unsigned int existing_idx = if_nametoindex(ifname);
+    if (existing_idx != 0) {
+        int cur_type = -1;
+        struct nl_msg* get_msg = nlmsg_alloc();
+        if (get_msg) {
+            genlmsg_put(get_msg, NL_AUTO_PORT, NL_AUTO_SEQ, nl80211_id, 0, 0,
+                        NL80211_CMD_GET_INTERFACE, 0);
+            nla_put_u32(get_msg, NL80211_ATTR_IFINDEX, existing_idx);
+            sendAndRecvLocked(
+                    get_msg,
+                    [](struct nl_msg* m, void* arg) -> int {
+                        auto* out_type = static_cast<int*>(arg);
+                        struct genlmsghdr* gnlh =
+                                static_cast<struct genlmsghdr*>(nlmsg_data(nlmsg_hdr(m)));
+                        struct nlattr* tb[NL80211_ATTR_MAX + 1] = {};
+                        nla_parse(tb, NL80211_ATTR_MAX, genlmsg_attrdata(gnlh, 0),
+                                  genlmsg_attrlen(gnlh, 0), nullptr);
+                        if (tb[NL80211_ATTR_IFTYPE]) {
+                            *out_type = static_cast<int>(nla_get_u32(tb[NL80211_ATTR_IFTYPE]));
+                        }
+                        return NL_SKIP;
+                    },
+                    &cur_type);
+            nlmsg_free(get_msg);
+        }
+        if (cur_type != static_cast<int>(iftype)) {
+            setIfaceDown(ifname);
+            struct nl_msg* set_msg = nlmsg_alloc();
+            if (!set_msg) return false;
+            genlmsg_put(set_msg, NL_AUTO_PORT, NL_AUTO_SEQ, nl80211_id, 0, 0,
+                        NL80211_CMD_SET_INTERFACE, 0);
+            nla_put_u32(set_msg, NL80211_ATTR_IFINDEX, existing_idx);
+            nla_put_u32(set_msg, NL80211_ATTR_IFTYPE, static_cast<uint32_t>(iftype));
+            int set_err = 0;
+            bool set_ok = sendAndRecvLocked(set_msg, nullptr, nullptr, &set_err);
+            nlmsg_free(set_msg);
+            if (!set_ok) {
+                LOG(ERROR) << "NL80211_CMD_SET_INTERFACE(" << ifname << ", type=" << iftype
+                           << ") failed: " << set_err;
+                return false;
+            }
+            LOG(INFO) << "Switched existing interface " << ifname << " from type=" << cur_type
+                      << " to type=" << iftype;
+        } else {
+            LOG(INFO) << "Virtual interface " << ifname << " already exists (type=" << cur_type
+                      << ")";
+        }
         refreshIfacesLocked();
         return true;
     }
@@ -630,7 +686,7 @@ Nl80211Iface* asIface(wifi_interface_handle h) {
 
 constexpr feature_set kSupportedFeatures =
         WIFI_FEATURE_INFRA | WIFI_FEATURE_INFRA_5G | WIFI_FEATURE_P2P | WIFI_FEATURE_SOFT_AP |
-        WIFI_FEATURE_AP_STA | WIFI_FEATURE_ADDITIONAL_STA | WIFI_FEATURE_TDLS;
+        WIFI_FEATURE_AP_STA | WIFI_FEATURE_TDLS;
 
 wifi_error nl_wifi_wait_for_driver_ready(void) {
     for (int i = 0; i < 100; ++i) {
@@ -795,7 +851,7 @@ wifi_error nl_wifi_get_valid_channels(wifi_interface_handle handle, int band, in
                 match = is_2g;
                 break;
             case WIFI_BAND_A:
-                match = is_5g && !ci.is_dfs;
+                match = is_5g && !ci.is_dfs && !ci.is_no_ir;
                 break;
             case WIFI_BAND_A_DFS:
                 match = is_5g && ci.is_dfs;
@@ -804,7 +860,7 @@ wifi_error nl_wifi_get_valid_channels(wifi_interface_handle handle, int band, in
                 match = is_5g;
                 break;
             case WIFI_BAND_ABG:
-                match = is_2g || (is_5g && !ci.is_dfs);
+                match = is_2g || (is_5g && !ci.is_dfs && !ci.is_no_ir);
                 break;
             case WIFI_BAND_ABG_WITH_DFS:
                 match = is_2g || is_5g;
@@ -953,6 +1009,98 @@ wifi_error nl_wifi_early_initialize(void) {
     return WIFI_SUCCESS;
 }
 
+wifi_error nl_wifi_get_chip_capabilities(wifi_handle handle,
+                                         wifi_chip_capabilities* chip_capabilities) {
+    if (!handle || !chip_capabilities) return WIFI_ERROR_INVALID_ARGS;
+    memset(chip_capabilities, 0, sizeof(*chip_capabilities));
+    chip_capabilities->max_mlo_association_link_count = 0;
+    chip_capabilities->max_mlo_str_link_count = 0;
+    chip_capabilities->max_concurrent_tdls_session_count = 1;
+    return WIFI_SUCCESS;
+}
+
+wifi_error nl_wifi_get_supported_iface_concurrency_matrix(
+        wifi_handle handle, wifi_iface_concurrency_matrix* matrix) {
+    if (!handle || !matrix) return WIFI_ERROR_INVALID_ARGS;
+    memset(matrix, 0, sizeof(*matrix));
+    matrix->num_iface_combinations = 2;
+
+    // Combination 0: STA(1) + AP(1) + P2P(1) within QCA6390 num_vdevs=3
+    auto& c0 = matrix->iface_combinations[0];
+    c0.max_ifaces = 3;
+    c0.num_iface_limits = 3;
+    c0.iface_limits[0] = {1, 1U << WIFI_INTERFACE_TYPE_STA};
+    c0.iface_limits[1] = {1, 1U << WIFI_INTERFACE_TYPE_AP};
+    c0.iface_limits[2] = {1, 1U << WIFI_INTERFACE_TYPE_P2P};
+
+    // Combination 1: Standalone Dual-Band Bridged SoftAP (2 vdevs, 2 channels)
+    auto& c1 = matrix->iface_combinations[1];
+    c1.max_ifaces = 1;
+    c1.num_iface_limits = 1;
+    c1.iface_limits[0] = {1, 1U << WIFI_INTERFACE_TYPE_AP_BRIDGED};
+
+    return WIFI_SUCCESS;
+}
+
+wifi_error nl_wifi_get_supported_radio_combinations_matrix(
+        wifi_handle handle, u32 max_size, u32* size,
+        wifi_radio_combination_matrix* radio_combination_matrix) {
+    if (!handle || !size || !radio_combination_matrix) return WIFI_ERROR_INVALID_ARGS;
+
+    // QCA6390 DBS 2x2: {2.4G}, {5G}, {2.4G + 5G}
+    const size_t sz_comb1 = sizeof(wifi_radio_combination) + sizeof(wifi_radio_configuration);
+    const size_t sz_comb2 = sizeof(wifi_radio_combination) + 2 * sizeof(wifi_radio_configuration);
+    const size_t needed = sizeof(wifi_radio_combination_matrix) + sz_comb1 + sz_comb1 + sz_comb2;
+    if (max_size < needed) {
+        *size = 0;
+        return WIFI_ERROR_INVALID_ARGS;
+    }
+
+    memset(radio_combination_matrix, 0, needed);
+    radio_combination_matrix->num_radio_combinations = 3;
+
+    uint8_t* ptr = reinterpret_cast<uint8_t*>(radio_combination_matrix->radio_combinations);
+
+    auto* r0 = reinterpret_cast<wifi_radio_combination*>(ptr);
+    r0->num_radio_configurations = 1;
+    r0->radio_configurations[0] = {WLAN_MAC_2_4_BAND, WIFI_ANTENNA_2X2};
+    ptr += sz_comb1;
+
+    auto* r1 = reinterpret_cast<wifi_radio_combination*>(ptr);
+    r1->num_radio_configurations = 1;
+    r1->radio_configurations[0] = {WLAN_MAC_5_0_BAND, WIFI_ANTENNA_2X2};
+    ptr += sz_comb1;
+
+    auto* r2 = reinterpret_cast<wifi_radio_combination*>(ptr);
+    r2->num_radio_configurations = 2;
+    r2->radio_configurations[0] = {WLAN_MAC_2_4_BAND, WIFI_ANTENNA_2X2};
+    r2->radio_configurations[1] = {WLAN_MAC_5_0_BAND, WIFI_ANTENNA_2X2};
+
+    *size = static_cast<u32>(needed);
+    return WIFI_SUCCESS;
+}
+
+wifi_error nl_wifi_set_radio_mode_change_handler(wifi_request_id /*id*/,
+                                                 wifi_interface_handle iface,
+                                                 wifi_radio_mode_change_handler eh) {
+    if (!iface) return WIFI_ERROR_INVALID_ARGS;
+    auto* state = asIface(iface)->hal;
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->radio_mode_handler = eh;
+    state->has_radio_mode_handler = true;
+    return WIFI_SUCCESS;
+}
+
+wifi_error nl_wifi_multi_sta_set_primary_connection(wifi_handle handle,
+                                                    wifi_interface_handle iface) {
+    return (handle && iface) ? WIFI_SUCCESS : WIFI_ERROR_INVALID_ARGS;
+}
+
+wifi_error nl_wifi_multi_sta_set_use_case(wifi_handle handle,
+                                          wifi_multi_sta_use_case /*use_case*/) {
+    return handle ? WIFI_SUCCESS : WIFI_ERROR_INVALID_ARGS;
+}
+
 }  // namespace
 
 extern "C" wifi_error init_wifi_vendor_hal_func_table(wifi_hal_fn* fn) {
@@ -992,6 +1140,15 @@ extern "C" wifi_error init_wifi_vendor_hal_func_table(wifi_hal_fn* fn) {
     fn->wifi_set_scan_mode = nl_wifi_set_scan_mode;
     fn->wifi_select_tx_power_scenario = nl_wifi_select_tx_power_scenario;
     fn->wifi_reset_tx_power_scenario = nl_wifi_reset_tx_power_scenario;
+
+    fn->wifi_get_chip_capabilities = nl_wifi_get_chip_capabilities;
+    fn->wifi_get_supported_iface_concurrency_matrix =
+            nl_wifi_get_supported_iface_concurrency_matrix;
+    fn->wifi_get_supported_radio_combinations_matrix =
+            nl_wifi_get_supported_radio_combinations_matrix;
+    fn->wifi_set_radio_mode_change_handler = nl_wifi_set_radio_mode_change_handler;
+    fn->wifi_multi_sta_set_primary_connection = nl_wifi_multi_sta_set_primary_connection;
+    fn->wifi_multi_sta_set_use_case = nl_wifi_multi_sta_set_use_case;
 
     return WIFI_SUCCESS;
 }
