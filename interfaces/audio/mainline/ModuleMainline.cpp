@@ -29,6 +29,7 @@ using ::aidl::android::hardware::audio::common::SourceMetadata;
 using ::aidl::android::media::audio::common::AudioDevice;
 using ::aidl::android::media::audio::common::AudioDeviceDescription;
 using ::aidl::android::media::audio::common::AudioFormatDescription;
+using ::aidl::android::media::audio::common::AudioFormatType;
 using ::aidl::android::media::audio::common::AudioIoFlags;
 using ::aidl::android::media::audio::common::AudioOffloadInfo;
 using ::aidl::android::media::audio::common::AudioOutputFlags;
@@ -307,6 +308,16 @@ ndk::ScopedAStatus ModuleMainline::calculateBufferSizeFrames(const AudioFormatDe
     if (const auto frames = passthrough::BufferSizeFrames(format, latency_ms, sample_rate);
         frames.has_value()) {
         *buffer_size_frames = *frames;
+        return ndk::ScopedAStatus::ok();
+    }
+    // Keep 48 kHz 10 ms-aligned normal-mixer buffers (e.g. 20 ms -> 960 frames)
+    // as exact multiples of 480 instead of rounding up to a power of two (1024).
+    // DSP front-ends such as Qualcomm q6asm enforce 480-frame (10 ms) hardware
+    // periods; 1024-frame bursts drift across period boundaries (1024 = 2*480+64)
+    // and trigger periodic AudioFlinger mixer throttling.
+    if (format.type == AudioFormatType::PCM && sample_rate == 48000 && latency_ms >= 20 &&
+        latency_ms % 10 == 0) {
+        *buffer_size_frames = (sample_rate / 1000) * latency_ms;
         return ndk::ScopedAStatus::ok();
     }
     return Module::calculateBufferSizeFrames(format, flags, latency_ms, sample_rate,
