@@ -22,8 +22,15 @@ namespace aidl::android::hardware::audio::core::mainline::alsa {
 namespace {
 
 constexpr int kMaxRecoverAttempts = 5;
+// Every -EIO has already blocked for ALSA's own wait timeout: do not add up many of them.
+constexpr int kMaxTimeoutAttempts = 1;
+
 constexpr unsigned int kSuspendRetryDelayUs = 10 * 1000;
 constexpr int64_t kNsPerSec = 1000000000LL;
+
+int MaxAttempts(snd_pcm_sframes_t err) {
+    return err == -EIO ? kMaxTimeoutAttempts : kMaxRecoverAttempts;
+}
 
 int64_t TimespecToNs(const snd_htimestamp_t& ts) {
     return static_cast<int64_t>(ts.tv_sec) * kNsPerSec + ts.tv_nsec;
@@ -325,6 +332,15 @@ int Pcm::Recover(int err) {
             usleep(kSuspendRetryDelayUs);
         }
         if (resume_err == 0) return 0;
+    } else if (err == -EIO || err == -EBADFD) {
+        // ALSA's wait_for_avail() returns -EIO on a transient DSP/DMA period
+        // timeout while leaving the substream in RUNNING state. Drop first so
+        // snd_pcm_prepare() can tear down and reopen the backend session
+        // instead of failing and wedging the AIDL stream in ERROR.
+        ++xruns_;
+        LOG(WARNING) << name_ << ": transient transfer error: " << ErrorString(err)
+                     << ", resetting PCM (xrun #" << xruns_ << ")";
+        snd_pcm_drop(handle_.get());
     } else if (err != -EINTR) {
         LOG(ERROR) << name_ << ": transfer error: " << ErrorString(err);
         return err;
@@ -350,7 +366,7 @@ snd_pcm_sframes_t Pcm::Write(const void* buffer, snd_pcm_uframes_t frames) {
             attempts = 0;
             continue;
         }
-        if (++attempts > kMaxRecoverAttempts) {
+        if (++attempts > MaxAttempts(written)) {
             LOG(ERROR) << name_ << ": giving up after " << attempts << " failed writes";
             return written;
         }
@@ -372,7 +388,7 @@ snd_pcm_sframes_t Pcm::Read(void* buffer, snd_pcm_uframes_t frames) {
             attempts = 0;
             continue;
         }
-        if (++attempts > kMaxRecoverAttempts) {
+        if (++attempts > MaxAttempts(read)) {
             LOG(ERROR) << name_ << ": giving up after " << attempts << " failed reads";
             return read;
         }

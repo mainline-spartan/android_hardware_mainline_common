@@ -504,18 +504,37 @@ void StreamMainline::ApplyPendingEndpoints() {
     alsa::ReorderChannelsAndroidToAlsa(buffer, frame_count, channel_count_, format,
                                        getContext().getChannelLayout());
     int32_t latency = 0;
-    bool any_ok = false;
-    for (auto& open : pcms_) {
-        const snd_pcm_sframes_t written = open.pcm->Write(buffer, frame_count);
-        if (written < 0) {
-            LOG(WARNING) << Tag() << __func__ << ": write to " << open.pcm->name()
-                         << " failed: " << alsa::ErrorString(static_cast<int>(written));
-            continue;
+    const auto write_all = [&] {
+        bool any_ok = false;
+        for (auto& open : pcms_) {
+            const snd_pcm_sframes_t written = open.pcm->Write(buffer, frame_count);
+            if (written < 0) {
+                LOG(WARNING) << Tag() << "TransferOutput: write to " << open.pcm->name()
+                             << " failed: " << alsa::ErrorString(static_cast<int>(written));
+                continue;
+            }
+            any_ok = true;
+            latency = std::max(latency, open.pcm->LatencyMs());
         }
-        any_ok = true;
-        latency = std::max(latency, open.pcm->LatencyMs());
+        return any_ok;
+    };
+    if (!write_all()) {
+        // Reopen the PCM device(s) once before giving up: returning an error to
+        // StreamCommonImpl permanently transitions the AIDL stream to ERROR.
+        LOG(WARNING) << Tag() << __func__ << ": all writes failed, reopening PCM device(s)";
+        ClosePcms();
+        const bool reopened = OpenPcms();
+        if (reopened && pcms_.empty()) {
+            // A direct stream owns every device now: drop this burst, the next one
+            // goes to the null device.
+            *latency_ms = null_device_.LatencyMs(buffer_size_frames_);
+            return ::android::OK;
+        }
+        if (!reopened || !write_all()) {
+            ClosePcms();
+            return ::android::INVALID_OPERATION;
+        }
     }
-    if (!any_ok) return ::android::INVALID_OPERATION;
     *latency_ms = latency;
     return ::android::OK;
 }
