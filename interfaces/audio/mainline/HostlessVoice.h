@@ -250,6 +250,10 @@ class HostlessVoice {
                         return false;
                     }
                 }
+                // 15 dB (1.5 dB a step), as the vendor's calls at the ear; without it a call goes on
+                for (const char* gain : {"ADC1 Volume", "ADC4 Volume"}) {
+                    if (!Set(gain, "10")) LOG(WARNING) << "Voice: no " << gain;
+                }
                 ApplyOutputRouteLocked(speaker_);
                 if (muted_) ApplyMicMuteLocked(true);
                 if (!Allowed()) return false;
