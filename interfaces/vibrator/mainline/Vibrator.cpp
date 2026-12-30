@@ -759,7 +759,8 @@ ndk::ScopedAStatus Vibrator::compose(const std::vector<CompositeEffect>& composi
             }
 
             int32_t durationMs = getPrimitiveDurationMs(e.primitive);
-            float amplitude = e.scale > 0.0f ? e.scale * mCurrentAmplitude : 0.0f;
+            // setAmplitude() belongs to on(): it must not carry over into compositions
+            float amplitude = e.scale;
 
             LOG(VERBOSE) << "compose primitive=" << static_cast<int>(e.primitive)
                          << " duration=" << durationMs << "ms scale=" << e.scale;
